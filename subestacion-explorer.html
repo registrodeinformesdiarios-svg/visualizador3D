@@ -1775,6 +1775,9 @@
   .vs-cab.inh { border-color:rgba(79,209,197,.35); color:rgba(79,209,197,.7); }
   .vs-cab.na { opacity:.35; }
   .vs-cab[disabled] { cursor:default; }
+  /* vista del modelo tal cual */
+  #btn-model-view.active { background:rgba(144,202,249,.18) !important; border-color:#90caf9 !important; box-shadow:0 0 0 1px #90caf9, 0 0 12px rgba(144,202,249,.35); }
+  #pp-mv.active { background:rgba(144,202,249,.18); border-color:#90caf9; color:#90caf9; }
   /* ══════════ LÍNEA DE TIEMPO v2 ══════════ */
   #sim-timeline { max-height:none; --tl-lw:170px; }
   #tl-header { gap:6px; padding:0 10px; flex-wrap:nowrap; overflow:hidden; height:40px; }
@@ -2003,6 +2006,7 @@
   <button class="tool-btn" id="btn-floor-cfg" title="Configurar piso de proyecto" onclick="toggleFloorConfig()" style="font-size:13px;">⊟</button>
   <button class="tool-btn" id="btn-timeline" title="Línea del tiempo de simulación" onclick="toggleTimeline()" style="color:#a78bfa;border-color:rgba(167,139,250,.3);font-size:13px;">⏱</button>
   <button class="tool-btn" id="btn-share" title="Compartir enlace del modelo" onclick="openShareDialog()" style="font-size:14px;">🔗</button>
+  <button class="tool-btn" id="btn-model-view" title="Ver el modelo tal cual (sin cimientos transparentes, excavaciones, grúas ni ayudas)" onclick="mvToggle()" style="font-size:14px;color:#90caf9;border-color:rgba(144,202,249,.35);">🏛</button>
 </div>
 
 <!-- Floor config panel -->
@@ -2925,7 +2929,7 @@ function applyCraneState(craneData) {
   if(hookShape) hookShape.position.y=-s.hookDepth;
 
   // Move attached object: pivot stays at hookPos + attachedOffset (constant)
-  if(attachedObject && attachedCraneId===craneData.id) {
+  if(attachedObject && attachedCraneId===craneData.id && !MV.on) {
     const hs=obj.getObjectByName('hookShape');
     if(hs){
       const hookWorld=new THREE.Vector3();
@@ -4119,7 +4123,7 @@ function showError(msg){const el=document.getElementById('load-error');el.textCo
 function onModelReady(gltf,name){
   const prev=scene.getObjectByName('__model__'); if(prev)scene.remove(prev);
   const model=gltf.scene; model.name='__model__';
-  model.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;} o.userData.__glb={p:o.position.clone(),q:o.quaternion.clone(),s:o.scale.clone()};});
+  model.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;} o.userData.__glb={p:o.position.clone(),q:o.quaternion.clone(),s:o.scale.clone(),v:o.visible};});
   scene.add(model);
   const box=new THREE.Box3().setFromObject(model);
   const center=box.getCenter(new THREE.Vector3()),size=box.getSize(new THREE.Vector3());
@@ -5239,7 +5243,7 @@ function initLiftPhysics(obj, hookPos) {
   });
 }
 function updateLiftPhysics(obj, hookWorldPos, dt) {
-  if (!liftPhysicsEnabled || !attachedObject) return;
+  if (!liftPhysicsEnabled || !attachedObject || MV.on) return;
   if (!liftPhys.ready || liftPhys._obj !== obj) { initLiftPhysics(obj, hookWorldPos); if (!liftPhys.ready) return; }
   const P = liftPhys, g = 9.81, damp = 1.1;
   const cr = cranes.find(c => c.id === attachedCraneId);
@@ -8243,6 +8247,7 @@ window.simPlay = function() {
 // Play current day. onDayEnd fires when finished. resetFirst controls whether
 // the scene is reset to initial conditions before this day plays.
 function startDayPlayback(onDayEnd, resetFirst) {
+  if (MV.on) mvToggle(false);
   SIM.playing = true;
   document.getElementById('tl-play-btn').textContent = '⏸ Pausar';
   _physicsDefault = liftPhysicsUser;   // la reproducción nunca cambia la preferencia del botón
@@ -8316,6 +8321,7 @@ window.tlToggleMusic = function() {
 };
 window.simPlayAll = function() {
   if (SIM.playing) { simPause(); return; }
+  if (MV.on) mvToggle(false);
   if (VS.showAll) vsToggleShowAll(false);
   SIM.userCam = false;
   if (!SIM.days.length) return;
@@ -8371,6 +8377,7 @@ window.simRewind = function() { simPause(); SIM.currentHour = 0; updatePlayhead(
 function easeInOut(t) { return t<=0?0 : t>=1?1 : t*t*(3-2*t); }
 
 function applySimFrame(hour) {
+  if (MV.on) mvToggle(false);   // mover la simulación sale de la vista del modelo tal cual
   _simHourNow = hour;
   // ── Titles ──
   const activeTitles = SIM.chips.filter(c => rowBlock(c.rowId)==='title' && c.startH<=hour && c.endH>=hour);
@@ -8546,6 +8553,57 @@ function gvFrame(hour) {
     _gvState = null;
   }
 }
+// ── Vista del modelo tal cual: el GLB como viene, sin ayudas de la simulación ──
+// Cimientos con su material original, sin excavaciones ni acopios, todo el modelo visible,
+// piezas en su posición del GLB, sin grúas, personaje ni distancias de aislamiento.
+// Al salir se restaura exactamente lo que había (la simulación sigue donde estaba).
+const MV = { on:false, snap:null };
+function mvEnter() {
+  const model = scene.getObjectByName('__model__'); if (!model) return false;
+  const S = { nodes:[], mats:[], other:[] };
+  model.traverse(o => { S.nodes.push([o, o.position.clone(), o.quaternion.clone(), o.scale.clone(), o.visible]); if (o.isMesh) S.mats.push([o, o.material]); });
+  const keepVis = o => S.other.push([o, o.visible]);
+  if (EXC.rt) keepVis(EXC.rt.g);
+  cranes.forEach(c => keepVis(c.object)); keepVis(charGroup);
+  const cab = scene.getObjectByName('__cables__'); if (cab) { keepVis(cab); cab.children.forEach(keepVis); }
+  scene.children.forEach(o => { if (o.name === '__tl_hl__' || o.name === '__vs_hl__') keepVis(o); });
+  MV.snap = S;
+  // modelo como viene en el GLB
+  model.traverse(o => {
+    const g = o.userData.__glb;
+    if (g) { o.position.copy(g.p); o.quaternion.copy(g.q); o.scale.copy(g.s); o.visible = g.v !== false; }
+    else if (o !== model) o.visible = false;   // ayudas añadidas por la app (bordes, capas de colado, marcas)
+  });
+  model.visible = true;
+  foundations.forEach(f => { if (!f.object) return; f.object.traverse(ch => { if (!ch.isMesh || ch.userData.__fdOverlay) return; const m = f.originalMats.get(ch.uuid); if (m) ch.material = m.length === 1 ? m[0] : m; }); });
+  if (EXC.rt) EXC.rt.g.visible = false;
+  cranes.forEach(c => { c.object.visible = false; }); charGroup.visible = false;
+  if (cab) { cab.visible = true; cab.children.forEach(m => { m.visible = !m.userData.clr; }); }
+  scene.children.forEach(o => { if (o.name === '__tl_hl__' || o.name === '__vs_hl__') o.visible = false; });
+  return true;
+}
+function mvExit() {
+  const S = MV.snap; MV.snap = null; if (!S) return;
+  S.nodes.forEach(([o, p, q, s, v]) => { o.position.copy(p); o.quaternion.copy(q); o.scale.copy(s); o.visible = v; });
+  S.mats.forEach(([o, m]) => { o.material = m; });
+  S.other.forEach(([o, v]) => { o.visible = v; });
+}
+function mvBtns() {
+  ['btn-model-view', 'pp-mv'].forEach(id => { const b = document.getElementById(id); if (!b) return; b.classList.toggle('active', MV.on); });
+  const pb = document.getElementById('pp-mv'); if (pb) pb.innerHTML = MV.on ? '🏛 Volver a la animación' : '🏛 Ver modelo tal cual';
+  const tb = document.getElementById('btn-model-view'); if (tb) tb.title = MV.on ? 'Volver a la vista de la simulación' : 'Ver el modelo tal cual (sin cimientos transparentes, excavaciones, grúas ni ayudas)';
+  document.body.classList.toggle('mv-on', MV.on);
+}
+window.mvToggle = function(on) {
+  on = on === undefined ? !MV.on : !!on; if (on === MV.on) return;
+  if (on) {
+    if (typeof PUB !== 'undefined' && PUB.playing) pubPlayToggle(); else if (SIM.playing) simPause();
+    if (VS.showAll) vsToggleShowAll(false);
+    if (!mvEnter()) return;
+  } else mvExit();
+  MV.on = on; mvBtns();
+};
+
 function gvReset() {   // al reiniciar / detener la simulación
   if (EXC.rt) EXC.rt.g.visible = true;
   const cab = scene.getObjectByName('__cables__'); if (cab) cab.visible = true;
@@ -11070,6 +11128,7 @@ function pubRenderPanel() {
   h += `<div class="pp-sec">🧭 Navegar el modelo</div>
     <div class="pp-help"><span>🖱 Arrastrar: girar</span><span>Clic der. / 2 dedos: desplazar</span><span>Rueda / pellizco: zoom</span><span>Doble clic: centrar</span></div>
     <div class="pp-actions"><button class="pp-btn" onclick="fcFit()">⤢ Ver todo el modelo</button>
+      <button class="pp-btn${MV.on ? ' active' : ''}" id="pp-mv" onclick="mvToggle()" title="El modelo tal como se diseñó: sin cimientos transparentes, excavaciones, grúas ni ayudas de la animación">${MV.on ? '🏛 Volver a la animación' : '🏛 Ver modelo tal cual'}</button>
       <button class="pp-btn ghost" onclick="pubExitSimple()" title="Abrir la interfaz completa con todas las herramientas">🛠 Herramientas completas</button></div>
     </div>`;
   el.innerHTML = h;
